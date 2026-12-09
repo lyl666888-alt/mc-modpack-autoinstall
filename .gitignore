@@ -1,0 +1,18 @@
+# secrets and local state
+.env
+.cache/
+downloads/
+server/
+.cf-install.json
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
