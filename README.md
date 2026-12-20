@@ -38,7 +38,32 @@ mod.
 
 - Python 3.9+ (standard library only)
 - Java + a Minecraft server jar for the pack's loader (Forge / NeoForge / Fabric / Quilt)
-- A CurseForge API key in `CF_API_KEY`
+- A CurseForge API key in `CF_API_KEY` — **only for API mode**; offline mode needs none
+
+## No API key yet? Use offline mode
+
+API access is granted per developer, by application and manual review, so the key
+can take a while to arrive. You do not have to wait: download the pack's **Server
+Pack** zip from its CurseForge page in a browser (no key involved), then install it
+locally.
+
+```bash
+python install_modpack.py --from-archive D:/Downloads/pack-server.zip \
+    --copy-mods-from D:/Prism/instances/pack/mods \
+    --server-dir D:/mc/server
+```
+
+Offline mode makes **no network calls** and never touches the API. It reads
+`manifest.json` from the zip, prints the Minecraft version and loader, writes
+`overrides/` into the server directory, and copies every `.jar` it finds under
+`--copy-mods-from` (a launcher instance's `mods/` folder, or a folder you filled
+by hand) into `mods/`. Files already present and byte-identical are skipped, so the
+command is safe to re-run.
+
+It also writes `mods-checklist.csv`: every entry the manifest asks for, with its
+project and file page, so you can see at a glance which mods you still have to
+fetch by hand. Nothing in that file comes from the API — it is derived from the
+pack archive you already have.
 
 ## Quick start
 
@@ -56,6 +81,10 @@ and accept `eula.txt` on first launch.
 | Flag | Meaning |
 | --- | --- |
 | `--slug` | modpack slug from its CurseForge URL (or `MODPACK_SLUG`) |
+| `--from-archive` | offline mode: install a local pack / server-pack zip, no key |
+| `--copy-mods-from` | offline mode: copy every `.jar` under this folder into `mods/` |
+| `--checklist` | offline mode: where to write `mods-checklist.csv` |
+| `--no-checklist` | offline mode: skip the checklist file |
 | `--server-dir` | target server directory (`SERVER_DIR`, default `./server`) |
 | `--game-version` | filter pack files by Minecraft version, e.g. `1.20.1` |
 | `--loader` | filter by `forge`, `neoforge`, `fabric`, `quilt`, `liteloader` |
@@ -82,9 +111,12 @@ and out of shell history.
 | Code | Meaning |
 | --- | --- |
 | 0 | success, or already up to date |
-| 2 | configuration problem (missing key or slug) |
+| 2 | configuration problem (missing key, slug, or archive) |
 | 3 | API or network error |
 | 4 | the file has no third-party download URL (author opt-out) |
+
+Offline mode only returns 0 or 2: it has no network path that could fail with 3 or
+be blocked with 4.
 
 ## Contributing to mod authors
 

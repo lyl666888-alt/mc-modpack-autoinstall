@@ -11,12 +11,18 @@ Typical use:
     cp .env.example .env        # then fill in CF_API_KEY
     python install_modpack.py --slug all-the-mods-9 --server-dir D:/mc/server
 
+No API key? Download the pack's server pack zip yourself and install it offline:
+
+    python install_modpack.py --from-archive D:/Downloads/pack-server.zip \
+        --copy-mods-from D:/Prism/instances/pack/mods --server-dir D:/mc/server
+
 Run with --dry-run first to see which pack version would be installed.
 """
 
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import json
 import os
@@ -246,15 +252,151 @@ def read_manifest(archive: Path) -> dict | None:
 
 
 # --------------------------------------------------------------------------- #
+# offline mode: install a pack archive you downloaded by hand (no API key)
+# --------------------------------------------------------------------------- #
+def count_overrides(archive: Path, prefix: str = "overrides/") -> int:
+    with zipfile.ZipFile(archive) as zf:
+        return sum(1 for info in zf.infolist()
+                   if not info.is_dir() and info.filename.startswith(prefix))
+
+
+def mod_jars(source: Path) -> list[Path]:
+    """Every .jar under a folder (recursive) or the single jar that was passed."""
+    if source.is_file():
+        return [source] if source.suffix.lower() == ".jar" else []
+    return sorted(p for p in source.rglob("*.jar") if p.is_file())
+
+
+def copy_mod_jars(source: Path, mods_dir: Path, force: bool) -> tuple[int, int]:
+    copied = skipped = 0
+    mods_dir.mkdir(parents=True, exist_ok=True)
+    for jar in mod_jars(source):
+        dest = mods_dir / jar.name
+        if dest.is_file() and not force and dest.stat().st_size == jar.stat().st_size \
+                and sha1_of(dest) == sha1_of(jar):
+            skipped += 1
+            continue
+        shutil.copy2(jar, dest)
+        copied += 1
+    return copied, skipped
+
+
+def write_checklist(path: Path, entries: list[dict], include_optional: bool) -> int:
+    """A reference list of every mod the manifest asks for, with its web pages."""
+    rows = []
+    for entry in entries:
+        if not entry.get("required") and not include_optional:
+            continue
+        project_id, file_id = entry.get("projectID"), entry.get("fileID")
+        rows.append({
+            "projectID": project_id,
+            "fileID": file_id,
+            "required": "yes" if entry.get("required") else "optional",
+            "project_page": f"https://www.curseforge.com/projects/{project_id}",
+            "file_page": f"https://www.curseforge.com/projects/{project_id}/files/{file_id}",
+        })
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="", encoding="utf-8-sig") as handle:
+        writer = csv.DictWriter(handle, fieldnames=["projectID", "fileID", "required",
+                                                    "project_page", "file_page"])
+        writer.writeheader()
+        writer.writerows(rows)
+    return len(rows)
+
+
+def run_from_archive(args, server_dir: Path) -> int:
+    """Offline install: no API call, no key, everything from a local archive."""
+    archive = Path(args.from_archive).expanduser()
+    if not archive.is_file():
+        print(f"error: archive not found: {archive}", file=sys.stderr)
+        return EXIT_CONFIG
+
+    print(f"archive : {archive.resolve()} ({human_bytes(archive.stat().st_size)})")
+    print(f"target  : {server_dir.resolve()}")
+
+    manifest = read_manifest(archive)
+    if manifest is None:
+        print("manifest: none — treating it as a plain server pack")
+        pending = count_overrides(archive, "") if args.dry_run else None
+        if args.dry_run:
+            print(f"dry run : would extract {pending} files")
+            return EXIT_OK
+        count = extract_flat(archive, server_dir)
+        print(f"extracted {count} files into the server directory")
+        return EXIT_OK
+
+    mc = manifest.get("minecraft", {})
+    loader_id = ", ".join(item.get("id", "?") for item in mc.get("modLoaders", []))
+    print(f"manifest: Minecraft {mc.get('version', '?')} / {loader_id or 'unknown loader'}")
+
+    entries = manifest.get("files", [])
+    required = sum(1 for e in entries if e.get("required"))
+    print(f"mods    : {required} required, {len(entries) - required} optional in the manifest")
+
+    if args.dry_run:
+        print(f"dry run : would write {count_overrides(archive)} override files, "
+              f"copy nothing")
+        return EXIT_OK
+
+    count = extract_overrides(archive, server_dir)
+    print(f"overrides: {count} files written")
+
+    mods_dir = server_dir / "mods"
+    if args.copy_mods_from:
+        source = Path(args.copy_mods_from).expanduser()
+        if not source.exists():
+            print(f"error: --copy-mods-from path not found: {source}", file=sys.stderr)
+            return EXIT_CONFIG
+        copied, skipped = copy_mod_jars(source, mods_dir, force=args.force)
+        print(f"mods    : {copied} copied, {skipped} already identical in {mods_dir.name}/")
+    elif args.skip_mods:
+        print("mods    : skipped on request")
+    else:
+        existing = len(list(mods_dir.glob("*.jar"))) if mods_dir.is_dir() else 0
+        print(f"mods    : {existing} jars already in {mods_dir.name}/ — "
+              f"pass --copy-mods-from <folder> to fill them from a client instance")
+
+    checklist = Path(args.checklist) if args.checklist else None
+    if checklist and not args.no_checklist:
+        written = write_checklist(checklist, entries, args.include_optional)
+        print(f"checklist: {written} entries -> {checklist}")
+
+    server_dir.mkdir(parents=True, exist_ok=True)
+    (server_dir / STATE_FILE).write_text(json.dumps({
+        "source": "from-archive",
+        "packFile": archive.name,
+        "archiveSha1": sha1_of(archive),
+        "installedAt": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    }, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    print("\ndone. Stop the server before this step next time, then start it again.")
+    print("Reminder: accept eula.txt and keep the modpack page linked in your notes.")
+    return EXIT_OK
+
+
+# --------------------------------------------------------------------------- #
 # main flow
 # --------------------------------------------------------------------------- #
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Install or update a CurseForge modpack on a self-hosted "
-                    "Minecraft server (metadata only, files come from the "
-                    "official CurseForge CDN).")
+                    "Minecraft server. Two modes: API mode (metadata via the "
+                    "CurseForge REST API, archives from the official CDN) or "
+                    "--from-archive mode (a pack zip you downloaded by hand, no "
+                    "API key needed).")
     parser.add_argument("--slug", help="modpack slug, e.g. all-the-mods-9 "
                                        "(default: $MODPACK_SLUG)")
+    parser.add_argument("--from-archive", metavar="ZIP",
+                        help="offline mode: install a local pack/server-pack zip; "
+                             "no API key and no network access are used")
+    parser.add_argument("--copy-mods-from", metavar="DIR",
+                        help="offline mode: copy every .jar found under DIR into "
+                             "mods/ (e.g. the mods/ folder of your launcher instance)")
+    parser.add_argument("--checklist", metavar="CSV", default="mods-checklist.csv",
+                        help="offline mode: where to write the mod reference list "
+                             "(default: mods-checklist.csv next to the script)")
+    parser.add_argument("--no-checklist", action="store_true",
+                        help="offline mode: do not write the checklist file")
     parser.add_argument("--server-dir", help="Minecraft server directory "
                                              "(default: $SERVER_DIR or ./server)")
     parser.add_argument("--game-version", help="filter files by MC version, e.g. 1.20.1")
@@ -272,14 +414,19 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     load_dotenv(Path(".env"))
+    server_dir = Path(args.server_dir or os.environ.get("SERVER_DIR", "./server")).expanduser()
+
+    if args.from_archive:
+        return run_from_archive(args, server_dir)
+
     api_key = os.environ.get("CF_API_KEY", "").strip()
     if not api_key:
-        print("error: CF_API_KEY is not set (put it in .env or export it).",
+        print("error: CF_API_KEY is not set (put it in .env or export it). "
+              "If you downloaded the pack zip yourself, use --from-archive instead.",
               file=sys.stderr)
         return EXIT_CONFIG
 
     slug = args.slug or os.environ.get("MODPACK_SLUG", "").strip()
-    server_dir = Path(args.server_dir or os.environ.get("SERVER_DIR", "./server")).expanduser()
     if not slug:
         print("error: --slug is required (or set MODPACK_SLUG).", file=sys.stderr)
         return EXIT_CONFIG
